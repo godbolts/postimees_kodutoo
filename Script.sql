@@ -1,131 +1,103 @@
-CREATE OR REPLACE TABLE palk_raw AS
-SELECT *
-FROM read_csv('C:/Users/mkari/berrybi/PA107.csv',
-              all_varchar = true,
-              header      = true);
+INSTALL excel;
+LOAD excel;
 
-SELECT * FROM palk_raw LIMIT 10;
+CREATE OR REPLACE TABLE raw_ratings AS
+  SELECT * FROM read_xlsx('C:/Users/mkari/postimees/tv_data.xlsx', sheet = 'Ratings');
+CREATE OR REPLACE TABLE raw_breaks AS
+  SELECT * FROM read_xlsx('C:/Users/mkari/postimees/tv_data.xlsx', sheet = 'Breaks');
 
-SELECT * FROM palk_raw WHERE palk_raw::VARCHAR LIKE '%..%';
+CREATE SCHEMA IF NOT EXISTS stg;
 
-CREATE OR REPLACE TABLE palk AS
-WITH pikk AS (
-    UNPIVOT palk_raw
-    ON "2021", "2022", "2023", "2024", "2025"
-    INTO NAME aasta VALUE vaartus_tekst
-)
-SELECT "Näitaja"               AS naitaja,
-       "Haldusüksus"           AS haldusuksus,
-       CAST(aasta AS INTEGER)  AS aasta,
-       CAST(CASE WHEN vaartus_tekst IN ('..', '...') THEN NULL
-                 ELSE vaartus_tekst END AS DECIMAL(10, 2)) AS vaartus
-FROM pikk;
+CREATE OR REPLACE TABLE stg.ratings AS
+SELECT
+    TRIM("Target")                          AS target_group,
+    TRIM("Channel")                         AS channel_name_src,
+    CAST("Year" AS INTEGER)                 AS year,
+    CAST("Month in Year" AS INTEGER)        AS month,
+    make_date(CAST("Year" AS INTEGER), CAST("Month in Year" AS INTEGER), 1) AS month_start,
+    CASE TRIM("All Day (PT 17)")
+         WHEN 'PT'     THEN 'PT'
+         WHEN 'Off PT' THEN 'OPT'
+    END                                     AS daypart,
+    CAST("15 mint LIVE TRP" AS DOUBLE)      AS live_15,
+    CAST("15 min TOTAL TRP" AS DOUBLE)      AS total_15,
+    CAST("1 mint LIVE TRP"  AS DOUBLE)      AS live_1,
+    CAST("1 min TOTAL TRP"  AS DOUBLE)      AS total_1
+FROM raw_ratings;
 
-DESCRIBE palk;
+CREATE OR REPLACE TABLE stg.breaks AS
+SELECT
+    TRIM("COMMCH_NAME_NM")                  AS channel_code_src,
+    CAST("AASTA" AS INTEGER)                AS year,
+    CAST("KUU" AS INTEGER)                  AS month,
+    make_date(CAST("AASTA" AS INTEGER), CAST("KUU" AS INTEGER), 1) AS month_start,
+    CASE TRIM("C_PRIMETIME")
+         WHEN 'Y' THEN 'PT'
+         WHEN 'N' THEN 'OPT'
+    END                                     AS daypart,
+    CAST("BREAK"  AS DOUBLE)                AS break_sec,
+    CAST("BOOKED" AS DOUBLE)                AS booked_sec
+FROM raw_breaks;
 
-SELECT COUNT(*)                  AS kokku,
-       COUNT(vaartus)            AS vaartusega,
-       COUNT(*) - COUNT(vaartus) AS puuduvad
-FROM palk;
+CREATE SCHEMA IF NOT EXISTS core;
 
-CREATE OR REPLACE TABLE haldusuksus AS
-WITH esmane AS (
-    SELECT TRIM("Haldusüksus") AS nimi,
-           MIN(rowid)          AS rida
-    FROM palk_raw
-    GROUP BY 1
-), tasemega AS (
-    SELECT nimi, rida,
-           CASE WHEN nimi = 'Eesti'        THEN 'riik'
-                WHEN nimi LIKE '% maakond' THEN 'maakond'
-                ELSE 'omavalitsus' END     AS tase
-    FROM esmane
-)
-SELECT nimi,
-       tase,
-       CASE WHEN tase = 'riik' THEN NULL
-            ELSE LAST_VALUE(CASE WHEN tase = 'maakond' THEN nimi END IGNORE NULLS)
-                     OVER (ORDER BY rida ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
-       END AS maakond,
-       rida
-FROM tasemega;
+CREATE OR REPLACE TABLE core.dim_channel AS
+SELECT * FROM (VALUES
+  ( 1, 'Kanal 2',        'Kanal 2 ee',     'K2',      'eesti', TRUE),
+  ( 2, 'Duo 3',          'duo 3',          'DUO3EE',  'eesti', TRUE),
+  ( 3, 'Duo 4',          'duo 4',          'DUO4',    'eesti', TRUE),
+  ( 4, 'Duo 5',          'duo 5',          'DUO5',    'eesti', TRUE),
+  ( 5, 'Duo 6',          'duo 6',          'DUO6EE',  'eesti', TRUE),
+  ( 6, 'MyHits',         'MyHits',         'MH',      'eesti', TRUE),
+  ( 7, 'Filmzone',       'Filmzone',       'FZ',      'eesti', TRUE),
+  ( 8, 'Eesti Kanal',    'Eesti Kanal',    'EK',      'eesti', TRUE),
+  ( 9, 'TLC',            'TLC',            'TLC',     'eesti', TRUE),
+  (10, 'Discovery',      'Discovery',      'DIS',     'eesti', TRUE),
+  (11, 'Viasat History', 'Viasat History', 'VH',      'eesti', TRUE),
+  (12, 'Kanal 7',        'Kanal 7',        'KANAL7',  'vene',  TRUE),
+  (13, 'Kino 7',         'Kino 7',         'KINO7',   'vene',  TRUE),
+  (14, 'Kanal 7+',       'Kanal 7+',       'KANAL7P', 'vene',  FALSE),
+  (15, 'Kidzone Max',    'Kidzone Max',    'KZMAX',   'laste', TRUE),
+  (16, 'Kidzone Mini',   'Kidzone Mini',   'KZM',     'laste', TRUE),
+  (17, 'Kidzone Max LV', NULL,             'KZMAXLV', 'laste', FALSE), 
+  (18, 'Kidzone LT',     NULL,             'KZLT',    'laste', FALSE)  
+) AS t(channel_key, channel_name, ratings_name, breaks_code, language_group, in_price_list_2026);
 
-SELECT tase, COUNT(*) AS yksusi
-FROM haldusuksus
-GROUP BY tase ORDER BY tase;
+CREATE OR REPLACE TABLE core.dim_month AS
+SELECT
+    CAST(t.ts AS DATE)                  AS month_start,
+    year(t.ts)                          AS year,
+    month(t.ts)                         AS month,
+    i.month_index,
+    CAST(t.ts AS DATE) BETWEEN DATE '2022-09-01' AND DATE '2025-08-01' AS ratings_complete,
+    CAST(t.ts AS DATE) >= DATE '2023-01-01'                            AS breaks_available
+FROM range(TIMESTAMP '2022-09-01', TIMESTAMP '2026-01-01', INTERVAL 1 MONTH) AS t(ts)
+JOIN (VALUES (1,1.00),(2,1.10),(3,1.25),(4,1.40),(5,1.70),(6,1.45),
+             (7,1.00),(8,1.35),(9,1.45),(10,1.50),(11,1.50),(12,1.45)
+     ) AS i(month, month_index)
+  ON i.month = month(t.ts);
 
-SELECT maakond, COUNT(*) AS omavalitsusi
-FROM haldusuksus
-WHERE tase = 'omavalitsus'
-GROUP BY maakond ORDER BY maakond;
+CREATE OR REPLACE TABLE core.dim_daypart AS
+SELECT * FROM (VALUES
+  ('PT',  'Prime time',     '17:00–23:59', 10.75),
+  ('OPT', 'Off prime time', '24:00–16:59',  7.75)
+) AS t(daypart, daypart_name, time_range, base_price_eur);
 
-CREATE OR REPLACE TABLE palk_eesti AS
-SELECT naitaja, aasta, vaartus
-FROM palk
-WHERE TRIM(haldusuksus) = 'Eesti';
+CREATE OR REPLACE TABLE core.fact_ratings AS
+SELECT c.channel_key, r.month_start, r.daypart, r.target_group,
+       r.live_15, r.total_15, r.live_1, r.total_1
+FROM stg.ratings r
+LEFT JOIN core.dim_channel c ON c.ratings_name = r.channel_name_src;
 
-CREATE OR REPLACE TABLE palk_piirkond AS
-SELECT h.tase, h.maakond,
-       regexp_replace(h.nimi, ', kuni [0-9]{4}$', '') AS haldusuksus,
-       p.naitaja, p.aasta,
-       MAX(p.vaartus) AS vaartus
-FROM palk p
-JOIN haldusuksus h ON h.nimi = TRIM(p.haldusuksus)
-WHERE h.tase <> 'riik'
-GROUP BY ALL;
-SELECT (SELECT COUNT(*) FROM palk)                AS kokku,
-       (SELECT COUNT(*) FROM palk_eesti)
-     + (SELECT COUNT(*) FROM palk_piirkond)       AS jaotatud;
+CREATE OR REPLACE TABLE core.fact_breaks AS
+SELECT c.channel_key, b.month_start, b.daypart,
+       b.break_sec, b.booked_sec,
+       b.booked_sec > b.break_sec AS is_overbooked
+FROM stg.breaks b
+LEFT JOIN core.dim_channel c ON c.breaks_code = b.channel_code_src;
 
-CREATE OR REPLACE VIEW v_piirkond_vs_eesti AS
-WITH vordlus AS (
-    SELECT p.tase, p.maakond, p.haldusuksus, p.naitaja, p.aasta,
-           p.vaartus,
-           e.vaartus                                AS eesti_vaartus,
-           ROUND(100 * p.vaartus / e.vaartus, 1)    AS protsent_eestist,
-           p.vaartus - e.vaartus                    AS vahe_eur
-    FROM palk_piirkond p
-    JOIN palk_eesti e USING (naitaja, aasta)
-)
-SELECT *,
-       ROUND(protsent_eestist
-             - FIRST_VALUE(protsent_eestist) OVER (PARTITION BY haldusuksus, naitaja
-                                                   ORDER BY aasta), 1)       AS muutus_pp,
-       CASE WHEN vaartus IS NOT NULL
-            THEN RANK() OVER (PARTITION BY tase, naitaja, aasta
-                              ORDER BY vaartus DESC NULLS LAST) END          AS koht
-FROM vordlus;
-
-CREATE OR REPLACE VIEW v_maakondade_vahe AS
-SELECT naitaja,
-       aasta,
-       ARG_MAX(haldusuksus, vaartus)               AS korgeim_maakond,
-       MAX(protsent_eestist)                       AS korgeim_pct,
-       ARG_MIN(haldusuksus, vaartus)               AS madalaim_maakond,
-       MIN(protsent_eestist)                       AS madalaim_pct,
-       ROUND(MAX(vaartus) / MIN(vaartus), 2)       AS korgeim_madalaim_suhe,
-       ROUND(STDDEV_POP(protsent_eestist), 1)      AS hajuvus_pp
-FROM v_piirkond_vs_eesti
-WHERE tase = 'maakond'
-GROUP BY naitaja, aasta;
-
-SELECT * FROM v_maakondade_vahe ORDER BY naitaja, aasta;
-
-SELECT *
-FROM v_piirkond_vs_eesti
-WHERE tase = 'maakond'
-ORDER BY naitaja, aasta, koht;
-
-COPY (SELECT * FROM palk_piirkond
-      ORDER BY tase, maakond, haldusuksus, naitaja, aasta)
-TO 'C:/Users/mkari/berrybi/palk_piirkond.csv' (HEADER, DELIMITER ',');
-
-COPY (SELECT * FROM v_piirkond_vs_eesti
-      ORDER BY tase, maakond, haldusuksus, naitaja, aasta)
-TO 'C:/Users/mkari/berrybi/piirkond_vs_eesti.csv' (HEADER, DELIMITER ',');
-
-COPY (SELECT * FROM v_maakondade_vahe
-      ORDER BY naitaja, aasta)
-TO 'C:/Users/mkari/berrybi/maakondade_vahe.csv' (HEADER, DELIMITER ',');
-
-CHECKPOINT;
+COPY core.dim_channel  TO 'C:/Users/mkari/postimees/dim_channel.parquet'  (FORMAT parquet);
+COPY core.dim_month    TO 'C:/Users/mkari/postimees/dim_month.parquet'    (FORMAT parquet);
+COPY core.dim_daypart  TO 'C:/Users/mkari/postimees/dim_daypart.parquet'  (FORMAT parquet);
+COPY core.fact_ratings TO 'C:/Users/mkari/postimees/fact_ratings.parquet' (FORMAT parquet);
+COPY core.fact_breaks  TO 'C:/Users/mkari/postimees/fact_breaks.parquet'  (FORMAT parquet);
